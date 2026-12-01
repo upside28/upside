@@ -2093,11 +2093,11 @@ function computeBilanStats(rows, futurSites){
     const bikeF=bikeFRows.map(r=>sd(r)?.bike).filter(v=>v!==null&&v!==undefined);
     const walkF=tcFRows.map(r=>sd(r)?.walk).filter(v=>v!==null&&v!==undefined);
     const co2F=rows.map(r=>sd(r)?.co2Annuel).filter(v=>v!==null&&v!==undefined);
-    let g=0,p=0,st=0,cr=0;const dlTC=[],dlCAR=[],dlBIKE=[],dlCO2=[];
+    let g=0,p=0,st=0,cr=0;const dlTC=[],dlCAR=[],dlBIKE=[],dlCO2=[],dlEFF=[];
     rows.forEach(r=>{
       const d=sd(r);if(!d)return;
       const mo=r.origEffectiveMin;const md=d.effectiveMin;
-      if(mo!==null&&md!==null){const delta=md-mo;if(Math.abs(delta)<=5)st++;else if(delta<0)g++;else p++;}
+      if(mo!==null&&md!==null){const delta=md-mo;if(Number.isFinite(delta))dlEFF.push(delta);if(Math.abs(delta)<=5)st++;else if(delta<0)g++;else p++;}
       // Même correction côté site envisagé : mode effectif (effectiveMin), pas le TC seul.
       if(d.effectiveMin!=null&&d.effectiveMin>60)cr++;
       if(r.origCO2Annuel!=null&&d.co2Annuel!=null)dlCO2.push(d.co2Annuel-r.origCO2Annuel);
@@ -2115,6 +2115,9 @@ function computeBilanStats(rows, futurSites){
       avgWalk:avg(walkF),
       avgCO2:avg(co2F),co2N:co2F.length,avgDCO2:avg(dlCO2),
       avgDTC:avg(dlTC),avgDCAR:avg(dlCAR),avgDBIKE:avg(dlBIKE),
+      // Écart de temps salarié par salarié sur le mode effectif (TC, voiture ou vélo selon le scénario).
+      // Moyenne non arrondie pour garder de la précision dans le score composite.
+      avgDEff:dlEFF.length?dlEFF.reduce((a,b)=>a+b,0)/dlEFF.length:null,medDEff:med(dlEFF),
       zoneConfort:n>0?Math.round((rows.filter(r=>{const d=sd(r);if(!d)return false;const v=d.effectiveMin;return v!==null&&v!==undefined&&v<=30;}).length/n)*100):null
     };
   });
@@ -2155,19 +2158,39 @@ function rBilan(){
   function scoreSite(s){
     // gains/pertes : nb salariés améliorés moins nb dégradés vs site actuel
     const gainsPertesNet = (s.gains||0) - (s.pertes||0);
-    // amélioration TC : positif si le site futur est plus rapide
-    const sTC=uM?s.medTC:s.avgTC;
-    const ameliorationTC = (oTC!==null&&sTC!==null) ? oTC-sTC : 0;
+    // amélioration de temps sur le mode effectif de chaque salarié (TC, voiture ou vélo),
+    // calculée salarié par salarié : positif si le site futur est plus rapide
+    const dEff = uM ? s.medDEff : s.avgDEff;
+    const ameliorationTemps = (dEff!==null&&dEff!==undefined) ? -dEff : 0;
     // amélioration cas sensibles : positif si le site futur en a moins
     const ameliorationCrit = (bStats.crit!==null&&s.crit!==null) ? bStats.crit-s.crit : 0;
-    return gainsPertesNet*0.6 + ameliorationTC*0.3 + ameliorationCrit*0.1;
+    return gainsPertesNet*0.6 + ameliorationTemps*0.3 + ameliorationCrit*0.1;
   }
-  const bestSite = bSites.length > 0
-    ? bSites.reduce((best,s) => scoreSite(s) > scoreSite(best) ? s : best)
-    : null;
+  // Comparaison de deux sites : > 0 si a est meilleur que b, 0 si ex aequo.
+  // Départage métier en cas d'égalité de score (à 0,05 près) :
+  // 1) moins d'impacts négatifs, 2) moins de cas sensibles, 3) meilleure zone confort, 4) moins de CO2.
+  const SCORE_EPS = 0.05;
+  function compareSites(a,b){
+    const d = scoreSite(a) - scoreSite(b);
+    if (Math.abs(d) > SCORE_EPS) return d;
+    if ((a.pertes||0) !== (b.pertes||0)) return (b.pertes||0) - (a.pertes||0);
+    if ((a.crit??0) !== (b.crit??0)) return (b.crit??0) - (a.crit??0);
+    if ((a.zoneConfort??0) !== (b.zoneConfort??0)) return (a.zoneConfort??0) - (b.zoneConfort??0);
+    if (a.avgCO2!=null && b.avgCO2!=null && a.avgCO2 !== b.avgCO2) return b.avgCO2 - a.avgCO2;
+    return 0;
+  }
+  const rankedSites = bSites.slice().sort((a,b) => compareSites(b,a));
+  const bestSite = rankedSites.length ? rankedSites[0] : null;
   // Le site actuel est recommandé si aucun site futur n'améliore strictement la situation
   const bestIsOrigin = !bestSite || scoreSite(bestSite) <= 0;
-  const bestLabel = bestIsOrigin ? S.origin.name+' (site actuel)' : bestSite.site.name;
+  // Sites à égalité parfaite avec le meilleur (après départage) : affichés « ex aequo »
+  const bestSites = bestIsOrigin ? [] : rankedSites.filter(s => compareSites(s,bestSite) === 0);
+  const isBestSite = s => bestSites.includes(s);
+  const bestLabel = bestIsOrigin
+    ? S.origin.name+' (site actuel)'
+    : bestSites.length > 1
+      ? bestSites.map(s=>s.site.name).join(' / ')+' (ex aequo)'
+      : bestSite.site.name;
 
   // ── Meilleur sur chaque indicateur (avec protection null, départ inclus) ──
   const tcValOrigin=uM?bStats.medTC:bStats.avgTC;
@@ -2349,12 +2372,17 @@ function rBilan(){
   bSites.forEach(s=>{h+=`<td class="neg vl">${fmt(s.pertes)}</td>`;});
   h+=bSites.length?`<td></td>`:'';h+=`</tr>`;
 
+  // Ligne score global — rend le classement lisible (site actuel = référence 0)
+  h+=`<tr><td class="lb">Score global <span style="font-size:10px;color:var(--hint)">(réf. actuel = 0)</span></td><td class="vl">0</td>`;
+  bSites.forEach(s=>{const sc=scoreSite(s);h+=`<td class="${sc>0?'pos':sc<0?'neg':''} vl">${(sc>0?'+':'')+sc.toFixed(1).replace('.',',')}</td>`;});
+  h+=bSites.length?`<td></td>`:'';h+=`</tr>`;
+
   // Ligne meilleur scénario global — le site de départ peut être le meilleur
   h+=`<tr style="background:var(--grn-bg)"><td class="lb" style="font-weight:500">Meilleur scenario global</td>`;
   // Colonne départ : cocher si bestIsOrigin
   h+=`<td class="${bestIsOrigin?'pos':''}" style="${bestIsOrigin?'font-weight:600':''}">${bestIsOrigin?'✓ Site actuel':'—'}</td>`;
   bSites.forEach(s=>{
-    const isBest=!bestIsOrigin&&bestSite&&s.site.name===bestSite.site.name&&scoreSite(s)>0;
+    const isBest=isBestSite(s);
     h+=`<td class="${isBest?'pos':''}" style="${isBest?'font-weight:600':''}">${isBest?'✓':'—'}</td>`;
   });
   h+=bSites.length?`<td class="pos" style="font-weight:600">${bestLabel}</td>`:'';
@@ -2363,7 +2391,7 @@ function rBilan(){
   // Section gains/pertes
   h+=`<div class="shdr">Impact positif et négatif de temps de transport par site <span style="font-size:10px;font-weight:400;color:var(--hint)">— Seuil de stabilité : ±5 min</span></div>`;
   bSites.forEach((s,i)=>{
-    const isBest=!bestIsOrigin&&bestSite&&s.site.name===bestSite.site.name&&scoreSite(s)>0;
+    const isBest=isBestSite(s);
     h+=`<div style="margin-bottom:10px;padding:10px 12px;border-radius:8px;border:1px solid ${isBest?'var(--grn-bd)':'var(--brd)'};background:${isBest?'var(--grn-bg)':'transparent'}">`;
     h+=`<div style="font-size:11px;font-weight:500;margin-bottom:5px;color:${SC[i]};display:flex;align-items:center;gap:7px">&#9632; Site ${BDEP[i]} — ${s.site.name}${isBest?`<span style="background:var(--grn);color:#fff;font-size:9px;padding:1px 7px;border-radius:3px">Recommande</span>`:''}`;
     h+=`</div>`;

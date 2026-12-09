@@ -1,8 +1,9 @@
 name: Weekly Staffing Recap
 
+# Déclenché chaque lundi à 8h (heure de Paris) par le planificateur externe, via workflow_dispatch.
+# La planification GitHub (« schedule ») est volontairement retirée : GitHub la lançait avec
+# plusieurs heures de retard, ce qui envoyait un second mail le lundi soir.
 on:
-  schedule:
-    - cron: '0 7 * * 1'
   workflow_dispatch:
 
 jobs:
@@ -31,6 +32,12 @@ jobs:
             const TO_ADDRESS          = 'upsiders@upside.paris';
             const LOGO_SRC            = 'data:image/png;base64,' + process.env.LOGO_BASE64;
 
+            // Échappement HTML (noms de clients avec « & », « < », etc.)
+            function esc(s) {
+              return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+            }
+            function iso(d) { return d.toISOString().slice(0, 10); }
+
             function isoMonday(date) {
               const d = new Date(date);
               const day = d.getUTCDay() || 7;
@@ -45,29 +52,29 @@ jobs:
               const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
               return Math.ceil((((d - yearStart) / 86400000) + 1) / 7);
             }
+            // Année ISO : celle du jeudi de la semaine (ex. la semaine du 29/12/2025 est 2026-W01)
+            function isoYear(date) {
+              const d = new Date(date);
+              d.setUTCHours(0, 0, 0, 0);
+              d.setUTCDate(d.getUTCDate() + 4 - (d.getUTCDay() || 7));
+              return d.getUTCFullYear();
+            }
+            const NOW      = new Date();
+            const LAST_MON = isoMonday(new Date(NOW.getTime() - 7 * 86400000));
+            const LAST_FRI = new Date(LAST_MON.getTime() + 4 * 86400000);
             function lastWeekKey() {
-              const now = new Date();
-              const lastMon = isoMonday(new Date(now.getTime() - 7 * 86400000));
-              const y = lastMon.getUTCFullYear();
-              const w = String(isoWeekNumber(lastMon)).padStart(2, '0');
-              return y + '-W' + w;
+              return isoYear(LAST_MON) + '-W' + String(isoWeekNumber(LAST_MON)).padStart(2, '0');
             }
             function lastWeekRange() {
-              const wk = lastWeekKey();
-              const parts = wk.split('-W');
-              const y = parseInt(parts[0], 10);
-              const wNum = parseInt(parts[1], 10);
-              const jan4 = new Date(Date.UTC(y, 0, 4));
-              const jan4Day = jan4.getUTCDay() || 7;
-              const monday = new Date(jan4.getTime() + (wNum * 7 - jan4Day - 6) * 86400000);
-              const friday = new Date(monday.getTime() + 4 * 86400000);
-              const MOIS = ['janvier','f\u00e9vrier','mars','avril','mai','juin','juillet','ao\u00fbt','septembre','octobre','novembre','d\u00e9cembre'];
-              return monday.getUTCDate() + ' ' + MOIS[monday.getUTCMonth()] + ' au ' + friday.getUTCDate() + ' ' + MOIS[friday.getUTCMonth()] + ' ' + friday.getUTCFullYear();
+              const MOIS = ['janvier','février','mars','avril','mai','juin','juillet','août','septembre','octobre','novembre','décembre'];
+              return LAST_MON.getUTCDate() + ' ' + MOIS[LAST_MON.getUTCMonth()] + ' au ' + LAST_FRI.getUTCDate() + ' ' + MOIS[LAST_FRI.getUTCMonth()] + ' ' + LAST_FRI.getUTCFullYear();
             }
 
             // ── Jours fériés français, calculés automatiquement pour n'importe quelle année ──
             // Même règle que l'outil de staffing (staffing.html) et que l'autre workflow.
+            const _fer = {};
             function joursFeries(y) {
+              if (_fer[y]) return _fer[y];
               const a = y % 19, b = Math.floor(y / 100), c = y % 100, d = Math.floor(b / 4), e = b % 4,
                     f = Math.floor((b + 8) / 25), g = Math.floor((b - f + 1) / 3), h = (19 * a + b - d - g + 15) % 30,
                     i = Math.floor(c / 4), k = c % 4, l = (32 + 2 * e + 2 * i - h - k) % 7,
@@ -77,51 +84,90 @@ jobs:
               const plus = function(n) { return new Date(paques + n * 86400000).toISOString().slice(0, 10); };
               // Jour de l'An, lundi de Pâques, 1er mai, 8 mai, Ascension, lundi de Pentecôte,
               // 14 juillet, 15 août, Toussaint, 11 novembre, Noël
-              return new Set([y + '-01-01', plus(1), y + '-05-01', y + '-05-08', plus(39), plus(50),
+              return _fer[y] = new Set([y + '-01-01', plus(1), y + '-05-01', y + '-05-08', plus(39), plus(50),
                               y + '-07-14', y + '-08-15', y + '-11-01', y + '-11-11', y + '-12-25']);
             }
-            function holidayPct(weekKey) {
-              const parts   = weekKey.split('-W');
-              const y       = parseInt(parts[0], 10);
-              const wNum    = parseInt(parts[1], 10);
-              const jan4    = new Date(Date.UTC(y, 0, 4));
-              const jan4Day = jan4.getUTCDay() || 7;
-              const monday  = new Date(jan4.getTime() + (wNum * 7 - jan4Day - 6) * 86400000);
-              let count = 0;
-              for (let n = 0; n < 5; n++) {   // du lundi au vendredi uniquement
-                const day = new Date(monday.getTime() + n * 86400000);
-                if (joursFeries(day.getUTCFullYear()).has(day.toISOString().slice(0, 10))) count++;
+            function isWorkday(d) { const w = d.getUTCDay(); return w !== 0 && w !== 6 && !joursFeries(d.getUTCFullYear()).has(iso(d)); }
+            function holidayCountWeek() {
+              let n = 0;
+              for (let k = 0; k < 5; k++) {   // du lundi au vendredi uniquement
+                const day = new Date(LAST_MON.getTime() + k * 86400000);
+                if (joursFeries(day.getUTCFullYear()).has(iso(day))) n++;
               }
-              return count / 5;
+              return n;
             }
 
-            async function supabaseFetch(table, params) {
+            // ── Congés validés (onglet Congés de l'outil) : jours ouvrés sur la semaine, demi-journées comprises ──
+            // Un congé dont l'annulation est demandée ou proposée reste validé tant qu'elle n'est pas acceptée.
+            const LEAVE_OK = ['approved', 'cancel_requested', 'cancel_proposed'];
+            function leaveDaysInWeek(l) {
+              const s0 = iso(LAST_MON), e0 = iso(LAST_FRI);
+              const s = l.start_date > s0 ? l.start_date : s0;
+              const e = l.end_date   < e0 ? l.end_date   : e0;
+              if (s > e) return 0;
+              let n = 0;
+              for (let d = new Date(s + 'T00:00:00Z'); iso(d) <= e; d = new Date(d.getTime() + 86400000)) if (isWorkday(d)) n++;
+              if (s === l.start_date && l.start_half === 'pm' && isWorkday(new Date(s + 'T00:00:00Z'))) n -= 0.5;
+              if (e === l.end_date   && l.end_half   === 'am' && isWorkday(new Date(e + 'T00:00:00Z'))) n -= 0.5;
+              return Math.max(0, n);
+            }
+
+            async function supabaseFetch(table, params, optional) {
               params = params || '';
               const url = SUPABASE_URL + '/rest/v1/' + table + '?' + params;
               const res = await fetch(url, {
                 headers: { 'apikey': SUPABASE_KEY, 'Authorization': 'Bearer ' + SUPABASE_KEY, 'Accept': 'application/json' },
               });
-              if (!res.ok) throw new Error('Supabase ' + table + ': ' + res.status + ' ' + (await res.text()));
+              if (!res.ok) {
+                if (optional) { console.log('Table ' + table + ' ignorée : ' + res.status); return []; }
+                throw new Error('Supabase ' + table + ': ' + res.status + ' ' + (await res.text()));
+              }
               return res.json();
             }
 
             const wk = lastWeekKey();
-            const [users, missions, entries, priorities] = await Promise.all([
-              supabaseFetch('users',      'select=*&archived=eq.false&order=last_name.asc'),
-              supabaseFetch('missions',   'select=*&archived=eq.false'),
+            const [users, missions, entries, priorities, leaves] = await Promise.all([
+              supabaseFetch('users',      'select=*&order=last_name.asc'),
+              // Toutes les missions, y compris archivées : une mission archivée après coup doit rester visible dans le récap
+              supabaseFetch('missions',   'select=*'),
               supabaseFetch('entries',    'select=*&week_key=eq.' + wk),
               supabaseFetch('priorities', 'select=*&order=due_date.asc'),
+              supabaseFetch('leave_requests', 'select=*&start_date=lte.' + iso(LAST_FRI) + '&end_date=gte.' + iso(LAST_MON), true),
             ]);
 
-            const hp = holidayPct(wk);
+            const nHol = holidayCountWeek();
+            const hp = nHol / 5;
             const collaborateurs = users.filter(function(u) { return u.role === 'collaborateur' && !u.archived; });
+            const missionById = {}; missions.forEach(function(m) { missionById[m.id] = m; });
+            const userName = function(u) { return esc(u.first_name + ' ' + u.last_name); };
+            const missionLabel = function(m) { return esc(m.task ? m.client + ' — ' + m.task : m.client); };
+            const P = function(t) { return '<p style="margin:0 0 2px;padding-left:16px;color:#374151;font-size:13px;">' + t + '</p>'; };
+
+            // Charge d'un collaborateur : même calcul que l'outil.
+            // Absences saisies, congés validés et jours fériés ne se cumulent pas : on retient le plus élevé.
+            function weekLoad(u) {
+              const ue  = entries.filter(function(e) { return e.user_id === u.id; });
+              const cat = function(e) { const m = missionById[e.mission_id]; return m ? m.category : null; };
+              const bil = ue.filter(function(e) { return !e.is_absence && cat(e) === 'billable'; });
+              const int = ue.filter(function(e) { return !e.is_absence && cat(e) === 'internal'; });
+              const abs = ue.filter(function(e) { return e.is_absence; });
+              const sum = function(a) { return a.reduce(function(s, e) { return s + (+e.pct || 0); }, 0); };
+              const lvDays = leaves.filter(function(l) { return l.user_id === u.id && LEAVE_OK.includes(l.status); })
+                                   .reduce(function(s, l) { return s + leaveDaysInWeek(l); }, 0);
+              const lv  = Math.min(1, lvDays / 5);
+              const b = sum(bil), i = sum(int), man = sum(abs);
+              const auto = Math.min(1, lv + hp);
+              const a = Math.max(man, auto);
+              return { bil: bil, int: int, abs: abs, b: b, i: i, man: man, lv: lv, a: a, tot: b + i + a,
+                       filled: (b + i + man) > 0 || auto >= 0.999 };
+            }
 
             // Section 1 : Missions
             const missionTotals  = {};
             const missionDetails = {};
             for (const e of entries) {
               if (e.is_absence || !e.mission_id) continue;
-              const m = missions.find(function(m) { return m.id === e.mission_id; });
+              const m = missionById[e.mission_id];
               if (!m || m.category !== 'billable') continue;
               missionTotals[e.mission_id]  = (missionTotals[e.mission_id] || 0) + e.pct;
               if (!missionDetails[e.mission_id]) missionDetails[e.mission_id] = [];
@@ -135,14 +181,13 @@ jobs:
               missionRows = '<p style="margin:2px 0;font-size:13px;">Aucune saisie facturable pour la semaine.</p>';
             } else {
               for (const [mid, total] of missionsSorted) {
-                const m = missions.find(function(m) { return m.id === mid; });
+                const m = missionById[mid];
                 if (!m) continue;
-                const label = m.task ? m.client + ' \u2014 ' + m.task : m.client;
                 const details = (missionDetails[mid] || [])
                   .sort(function(a, b) { return b.pct - a.pct; })
-                  .map(function(d) { return d.user.first_name + ' ' + d.user.last_name + ' (' + Math.round(d.pct * 100) + '%)'; })
+                  .map(function(d) { return userName(d.user) + ' (' + Math.round(d.pct * 100) + '%)'; })
                   .join(', ');
-                missionRows += '<p style="margin:6px 0 2px;font-weight:700;color:#1a2234;">\u2022 ' + label + ' : ' + Math.round(total * 100) + '%</p>';
+                missionRows += '<p style="margin:6px 0 2px;font-weight:700;color:#1a2234;">• ' + missionLabel(m) + ' : ' + Math.round(total * 100) + '%</p>';
                 missionRows += '<p style="margin:0 0 2px;padding-left:16px;color:#374151;font-size:13px;">' + details + '</p><br>';
               }
             }
@@ -150,63 +195,53 @@ jobs:
             // Section 2 : Collaborateurs
             let collabRows = '';
             for (const u of collaborateurs) {
-              const ue  = entries.filter(function(e) { return e.user_id === u.id; });
-              const bil = ue.filter(function(e) { const m = missions.find(function(m) { return m.id === e.mission_id; }); return m && m.category === 'billable'; });
-              const int = ue.filter(function(e) { const m = missions.find(function(m) { return m.id === e.mission_id; }); return m && m.category === 'internal'; });
-              const abs = ue.filter(function(e) { return e.is_absence; });
-              const totalBil = bil.reduce(function(s, e) { return s + e.pct; }, 0);
-              const totalInt = int.reduce(function(s, e) { return s + e.pct; }, 0);
-              const totalAbs = abs.reduce(function(s, e) { return s + e.pct; }, 0);
-              const total    = totalBil + totalInt + Math.max(totalAbs, hp);
-              const pctColor = total >= 1 ? '#c9a84c' : '#1a2234';
-              const pctStr   = Math.round(total * 100) + '%';
-              collabRows += '<p style="margin:10px 0 2px;font-weight:700;">' + u.first_name + ' ' + u.last_name + ' : <span style="color:' + pctColor + ';">' + pctStr + '</span></p>';
-              if (!ue.length && hp === 0) {
-                collabRows += '<p style="margin:0 0 2px;padding-left:16px;color:#374151;font-size:13px;">Pas de staffing renseign\u00e9 cette semaine</p>';
-              } else {
-                for (const e of bil.sort(function(a, b) { return b.pct - a.pct; })) {
-                  const m = missions.find(function(m) { return m.id === e.mission_id; });
-                  if (!m) continue;
-                  const label = m.task ? m.client + ' \u2014 ' + m.task : m.client;
-                  collabRows += '<p style="margin:0 0 2px;padding-left:16px;color:#374151;font-size:13px;">' + label + ' : ' + Math.round(e.pct * 100) + '%</p>';
-                }
-                for (const e of int.sort(function(a, b) { return b.pct - a.pct; })) {
-                  const m = missions.find(function(m) { return m.id === e.mission_id; });
-                  if (!m) continue;
-                  const label = m.task ? m.client + ' \u2014 ' + m.task : m.client;
-                  collabRows += '<p style="margin:0 0 2px;padding-left:16px;color:#374151;font-size:13px;">' + label + ' : ' + Math.round(e.pct * 100) + '%</p>';
-                }
-                for (const e of abs) {
-                  collabRows += '<p style="margin:0 0 2px;padding-left:16px;color:#374151;font-size:13px;">Cong\u00e9s / Absences : ' + Math.round(e.pct * 100) + '%</p>';
-                }
-                if (hp > 0) {
-                  collabRows += '<p style="margin:0 0 2px;padding-left:16px;color:#374151;font-size:13px;">Jours f\u00e9ri\u00e9s : ' + Math.round(hp * 100) + '%</p>';
-                }
+              const L = weekLoad(u);
+              const pctColor = L.tot >= 1 ? '#c9a84c' : '#1a2234';
+              collabRows += '<p style="margin:10px 0 2px;font-weight:700;">' + userName(u) + ' : <span style="color:' + pctColor + ';">' + Math.round(L.tot * 100) + '%</span></p>';
+              if (!L.filled) {
+                collabRows += P('Pas de staffing renseigné cette semaine');
+                if (L.lv > 0) collabRows += P('Congés validés : ' + Math.round(L.lv * 100) + '%');
+                if (hp > 0)   collabRows += P('Jours fériés : ' + Math.round(hp * 100) + '%');
+                continue;
               }
+              for (const e of L.bil.slice().sort(function(a, b) { return b.pct - a.pct; })) {
+                const m = missionById[e.mission_id]; if (m) collabRows += P(missionLabel(m) + ' : ' + Math.round(e.pct * 100) + '%');
+              }
+              for (const e of L.int.slice().sort(function(a, b) { return b.pct - a.pct; })) {
+                const m = missionById[e.mission_id]; if (m) collabRows += P(missionLabel(m) + ' : ' + Math.round(e.pct * 100) + '%');
+              }
+              for (const e of L.abs) collabRows += P('Congés / Absences (saisie) : ' + Math.round(e.pct * 100) + '%');
+              if (L.lv > 0) collabRows += P('Congés validés : ' + Math.round(L.lv * 100) + '%');
+              if (hp > 0)   collabRows += P('Jours fériés : ' + Math.round(hp * 100) + '%');
             }
 
-            // Section 3 : Priorités
+            // Section 3 : Priorités (non archivées) des deux prochaines semaines
             const today = new Date(); today.setUTCHours(0, 0, 0, 0);
             const limit = new Date(today.getTime() + 14 * 86400000);
             const JOURS_LONG = ['Dimanche','Lundi','Mardi','Mercredi','Jeudi','Vendredi','Samedi'];
-            const MOIS_LONG  = ['janvier','f\u00e9vrier','mars','avril','mai','juin','juillet','ao\u00fbt','septembre','octobre','novembre','d\u00e9cembre'];
+            const MOIS_LONG  = ['janvier','février','mars','avril','mai','juin','juillet','août','septembre','octobre','novembre','décembre'];
+            // Les collaborateurs concernés sont enregistrés dans assignees (tableau) ou assignees_json (texte)
+            function prioAssignees(p) {
+              if (Array.isArray(p.assignees) && p.assignees.length) return p.assignees;
+              if (p.assignees_json) { try { return JSON.parse(p.assignees_json) || []; } catch (e) { return []; } }
+              return [];
+            }
             const upcomingPrios = priorities
-              .filter(function(p) { const d = new Date(p.due_date); d.setUTCHours(0,0,0,0); return d >= today && d <= limit; })
+              .filter(function(p) { if (p.archived) return false; const d = new Date(p.due_date); d.setUTCHours(0,0,0,0); return d >= today && d <= limit; })
               .sort(function(a, b) { return new Date(a.due_date) - new Date(b.due_date); });
             let prioRows = '';
             if (!upcomingPrios.length) {
-              prioRows = '<p style="margin:2px 0;font-size:13px;">Aucune priorit\u00e9 renseign\u00e9e pour les deux prochaines semaines.</p>';
+              prioRows = '<p style="margin:2px 0;font-size:13px;">Aucune priorité renseignée pour les deux prochaines semaines.</p>';
             } else {
               for (const p of upcomingPrios) {
                 const d      = new Date(p.due_date);
                 const dateFr = JOURS_LONG[d.getUTCDay()] + ' ' + d.getUTCDate() + ' ' + MOIS_LONG[d.getUTCMonth()] + ' ' + d.getUTCFullYear();
-                const m      = missions.find(function(m) { return m.id === p.mission_id; });
-                const mLabel = m ? (m.task ? m.client + ' \u2014 ' + m.task : m.client) : '';
-                const nameLabel = mLabel ? p.name + ' (' + mLabel + ')' : p.name;
-                const assignees = (p.assignees || [])
+                const m      = missionById[p.mission_id];
+                const nameLabel = m ? esc(p.name) + ' (' + missionLabel(m) + ')' : esc(p.name);
+                const assignees = prioAssignees(p)
                   .map(function(uid) { return users.find(function(u) { return u.id === uid; }); })
                   .filter(Boolean)
-                  .map(function(u) { return u.first_name + ' ' + u.last_name; })
+                  .map(userName)
                   .join(', ');
                 prioRows += '<p style="margin:2px 0;font-size:13px;"><strong>' + dateFr + '</strong> : ' + nameLabel + '</p>';
                 if (assignees) prioRows += '<p style="margin:0 0 6px;padding-left:16px;font-size:12px;color:#6b7280;">Collaborateurs : ' + assignees + '</p>';
@@ -226,21 +261,21 @@ jobs:
               '<img src="' + LOGO_SRC + '" alt="Upside" style="height:32px;width:auto;">',
               '</td></tr>',
               '<tr><td style="padding:32px;font-size:14px;line-height:1.7;color:#1a2234;">',
-              '<h1 style="color:#1a2234;font-size:18px;margin:0 0 4px;">R\u00c9CAPITULATIF HEBDOMADAIRE DE STAFFING</h1>',
+              '<h1 style="color:#1a2234;font-size:18px;margin:0 0 4px;">RÉCAPITULATIF HEBDOMADAIRE DE STAFFING</h1>',
               '<p style="color:#6b7280;font-size:13px;margin:0 0 16px;">' + wkLbl + '</p>',
               '<hr style="border:none;border-top:1px solid #e5e7eb;margin:16px 0;"><br>',
               '<h2 style="color:#1a2234;font-size:15px;margin:20px 0 10px;">1. MISSIONS</h2><br>',
               missionRows,
               '<hr style="border:none;border-top:1px solid #e5e7eb;margin:16px 0;"><br>',
-              '<h2 style="color:#1a2234;font-size:15px;margin:20px 0 10px;">2. D\u00c9TAIL PAR COLLABORATEUR</h2><br>',
+              '<h2 style="color:#1a2234;font-size:15px;margin:20px 0 10px;">2. DÉTAIL PAR COLLABORATEUR</h2><br>',
               collabRows,
               '<hr style="border:none;border-top:1px solid #e5e7eb;margin:16px 0;"><br>',
-              '<h2 style="color:#1a2234;font-size:15px;margin:20px 0 10px;">3. GESTION DES PRIORIT\u00c9S (2 semaines \u00e0 venir)</h2><br>',
+              '<h2 style="color:#1a2234;font-size:15px;margin:20px 0 10px;">3. GESTION DES PRIORITÉS (2 semaines à venir)</h2><br>',
               prioRows,
               '<hr style="border:none;border-top:1px solid #e5e7eb;margin:16px 0;">',
               '</td></tr>',
               '<tr><td style="background:#f9f9f7;padding:16px 32px;border-top:1px solid #e5e7eb;">',
-              '<p style="margin:0;font-size:11px;color:#9ca3af;">Email g\u00e9n\u00e9r\u00e9 automatiquement par l\'outil de staffing Upside.</p>',
+              '<p style="margin:0;font-size:11px;color:#9ca3af;">Email généré automatiquement par l\'outil de staffing Upside.</p>',
               '</td></tr>',
               '</tbody></table>',
               '</td></tr></tbody></table>',
@@ -274,7 +309,7 @@ jobs:
                 headers: { 'Authorization': 'Bearer ' + access_token, 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                   message: {
-                    subject: 'Staffing Upside \u2014 ' + wkLbl,
+                    subject: 'Staffing Upside — ' + wkLbl,
                     body: { contentType: 'html', content: htmlBody },
                     toRecipients: [{ emailAddress: { address: TO_ADDRESS } }],
                   },
@@ -283,7 +318,7 @@ jobs:
               }
             );
             if (sendRes.status === 202) {
-              console.log('Email envoy\u00e9 \u2014 ' + wkLbl + ' \u2192 ' + TO_ADDRESS);
+              console.log('Email envoyé — ' + wkLbl + ' → ' + TO_ADDRESS);
             } else {
               throw new Error('Echec envoi Graph : ' + sendRes.status + ' ' + (await sendRes.text()));
             }
